@@ -109,3 +109,31 @@ test('diagnostics never copy callback path, key, message body or arbitrary reaso
  const data=eventDiagnostic('events/subscribe',{...raw(),text:'private body'},false,{reason:'private body'},true,true);
  const text=JSON.stringify(data);assert.ok(text.includes('connectors.api.openai.com'));for(const value of ['private-token',secret,'private body'])assert.ok(!text.includes(value));assert.equal(data.reason,'internal_error');
 });
+
+test('registry diagnostics are read-only, survive expiry and omit sensitive data', async () => {
+ const {events,db}=fixture(), m=mock(()=>new Response(null,{status:503}));
+ try {
+  assert.equal(events.status().activeSubscriptions,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master").get()?.n,0);
+  const sub:any=await events.request('events/subscribe','owner',raw());
+  assert.equal(events.status().expiresAt,sub.refreshBefore);
+  assert.ok(events.status().lastSubscribedAt);
+  assert.equal(events.status().lastRenewedAt,null);
+  await events.request('events/subscribe','owner',raw());
+  assert.ok(events.status().lastRenewedAt);
+  await events.enqueue('private-message',[],new Date().toISOString());
+  await events.tick();
+  const s=events.status();
+  assert.equal(s.activeSubscriptions,1);
+  assert.equal(s.pendingDeliveries,1);
+  assert.equal(s.lastDeliveryStatus,503);
+  assert.equal(s.lastDeliveryError,'callback_rejected');
+  assert.doesNotMatch(JSON.stringify(s),/private-message|private-token|whsec_|owner/);
+  db.exec('UPDATE event_subscriptions SET expires=1');
+  assert.equal(events.status().pendingDeliveries,0);
+  await events.tick();
+  assert.equal(events.status().activeSubscriptions,0);
+  assert.equal(events.status().expiresAt,null);
+  assert.equal(events.status().lastDeliveryStatus,503);
+ } finally {m.restore();db.close()}
+});

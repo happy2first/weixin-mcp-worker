@@ -104,6 +104,35 @@ export class WeixinEvents {
     sql.exec(`CREATE TABLE IF NOT EXISTS event_deliveries (sub_id TEXT NOT NULL, occurrence TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(sub_id,occurrence))`);
     sql.exec("CREATE INDEX IF NOT EXISTS idx_event_retry ON event_deliveries(status,retry_at)");
   }
+  // Registry-wide, bounded history. Never store callback URLs, tokens or payloads here.
+  private record(kind: "subscribe" | "renew" | "delivery", status: number | null = null) {
+    try {
+      const sql = this.ctx.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS event_diagnostics(kind TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, http_status INTEGER)");
+      sql.exec("INSERT OR REPLACE INTO event_diagnostics VALUES(?,?,?)", kind, Date.now(), status);
+    } catch { console.warn("Event diagnostics unavailable"); }
+  }
+  status() {
+    const sql = this.ctx.storage.sql, now = Date.now();
+    const exists = (name: string) => sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name).toArray().length > 0;
+    const active = exists("event_subscriptions")
+      ? sql.exec<{ n: number; expiry: number | null }>("SELECT COUNT(*) n, MIN(expires) expiry FROM event_subscriptions WHERE expires>?", now).toArray()[0]
+      : { n: 0, expiry: null };
+    const pending = exists("event_deliveries") && active.n
+      ? sql.exec<{ n: number }>("SELECT COUNT(*) n FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.sub_id WHERE d.status='pending' AND s.expires>?", now).toArray()[0].n : 0;
+    const rows = exists("event_diagnostics")
+      ? sql.exec<{ kind: string; at_ms: number; http_status: number | null }>("SELECT kind,at_ms,http_status FROM event_diagnostics").toArray() : [];
+    const iso = (ms?: number | null) => ms == null ? null : new Date(ms).toISOString();
+    const time = (kind: string) => iso(rows.find(row => row.kind === kind)?.at_ms);
+    const code = rows.find(row => row.kind === "delivery")?.http_status ?? null;
+    return {
+      enabled: eventsEnabled(this.env), activeSubscriptions: active.n, expiresAt: iso(active.expiry),
+      lastSubscribedAt: time("subscribe"), lastRenewedAt: time("renew"), pendingDeliveries: pending,
+      lastDeliveryAt: time("delivery"), lastDeliveryStatus: code || null,
+      lastDeliveryError: code === null || (code >= 200 && code < 300) ? null
+        : code === 0 ? "delivery_failed" : code >= 300 && code < 400 ? "redirect_rejected" : "callback_rejected",
+    };
+  }
   async request(method: string, owner: string, params: any) {
     this.schema();
     if (!authorized(owner, this.env)) throw new EventError(-32001, "events_access_denied");
@@ -157,6 +186,7 @@ export class WeixinEvents {
     if (!current && sql.exec<{ n: number }>("SELECT COUNT(*) n FROM event_subscriptions WHERE expires>?", Date.now()).toArray()[0].n >= 100) throw new EventError(-32001, "subscription_limit");
     sql.exec(`INSERT INTO event_subscriptions VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,old_secret=excluded.old_secret,rotation_until=excluded.rotation_until,expires=excluded.expires,verified_until=excluded.verified_until,revision=excluded.revision`,
       id, owner, encryptedUrl, identity.filters, encrypted, old && old !== secret ? existing.secret : existing?.old_secret ?? null, old && old !== secret ? now + 300_000 : existing?.rotation_until ?? 0, expires, now + 300_000, crypto.randomUUID());
+    this.record(existing && existing.expires > now ? "renew" : "subscribe");
     return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false };
     } finally { if (this.mutations.get(id) === mutation) this.mutations.delete(id); }
   }
@@ -210,6 +240,7 @@ export class WeixinEvents {
     // All failures, including 410 and redirects, leave the subscription active.
     // The network layer never follows a redirect. Retry continues until expiry.
     sql.exec("UPDATE event_deliveries SET status=?,retry_at=? WHERE sub_id=? AND occurrence=?", success ? "sent" : "pending", Date.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(d.attempts, 6)) + Math.floor(Math.random() * 5000), d.sub_id, d.occurrence);
+    this.record("delivery", status);
     if (!success) {
       let callbackHost: string | undefined;
       try { callbackHost = new URL(await unseal(sub.url, sub.id, this.env)).hostname; } catch {}

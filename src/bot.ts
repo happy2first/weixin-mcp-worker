@@ -457,6 +457,7 @@ export class WeixinBotDO extends DurableObject<Env> {
       contextMessage: account?.contextState === "invalid" ? "微信会话上下文已失效，请在微信里给 ClawBot 发一条消息刷新会话" : null,
       messageCount: Number(counts?.total || 0),
       pendingInbound: Number(counts?.pending || 0),
+      pendingEventOutbox: this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) n FROM message_event_outbox WHERE ready=1 AND emitted=0").toArray()[0].n,
       mediaCount: media.count,
       mediaBytes: media.bytes,
       mediaSingleFileLimitBytes: MAX_MEDIA_BYTES,
@@ -891,6 +892,7 @@ export class WeixinBotDO extends DurableObject<Env> {
   async fetch(request:Request):Promise<Response> {
     const url=new URL(request.url);
     try {
+      if (request.method === "GET" && url.pathname === "/events/status") return json(this.events.status());
       if (request.method === "GET" && url.pathname === "/registry/users") return json(await this.registryList());
       if (request.method === "GET" && url.pathname === "/status") return json(await this.status());
       if (request.method === "GET" && url.pathname === "/retention") { this.ensureSchema(); return json(await retentionStatus(this.ctx.storage as any)); }
