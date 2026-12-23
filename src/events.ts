@@ -56,10 +56,12 @@ export function callbackUrl(raw: string, env: Env): string {
 export const eventsEnabled = (env: Env) => env.EVENTS_ENABLED !== "false";
 // owner is supplied exclusively by the outer verified Access JWT, never RPC params.
 export function authorized(owner: string, env: Env) { return eventsEnabled(env) && typeof owner === "string" && owner.trim().length > 0; }
-export function expiration(ttl: unknown, now: number): number {
+// SQLite expires is NOT NULL. Map this sentinel to null at the protocol boundary.
+const NO_EXPIRY = Number.MAX_SAFE_INTEGER;
+export function expiration(ttl: unknown, _now: number): number {
   if (ttl !== undefined && ttl !== null && (typeof ttl !== "number" || !Number.isSafeInteger(ttl) || ttl <= 0)) invalid("invalid_ttl");
-  // Finite leases only; null is a request, not an obligation to grant infinity.
-  return now + Math.max(60_000, Math.min(typeof ttl === "number" ? ttl : 86_400_000, 7 * 86_400_000));
+  // ttlMs is a suggestion. This private service keeps subscriptions until unsubscribe.
+  return NO_EXPIRY;
 }
 async function digest(value: string) {
   return Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))).toString("hex");
@@ -126,7 +128,8 @@ export class WeixinEvents {
     const time = (kind: string) => iso(rows.find(row => row.kind === kind)?.at_ms);
     const code = rows.find(row => row.kind === "delivery")?.http_status ?? null;
     return {
-      enabled: eventsEnabled(this.env), activeSubscriptions: active.n, expiresAt: iso(active.expiry),
+      enabled: eventsEnabled(this.env), activeSubscriptions: active.n, permanent: active.expiry === NO_EXPIRY,
+      expiresAt: active.expiry === NO_EXPIRY ? null : iso(active.expiry),
       lastSubscribedAt: time("subscribe"), lastRenewedAt: time("renew"), pendingDeliveries: pending,
       lastDeliveryAt: time("delivery"), lastDeliveryStatus: code || null,
       lastDeliveryError: code === null || (code >= 200 && code < 300) ? null
@@ -187,7 +190,7 @@ export class WeixinEvents {
     sql.exec(`INSERT INTO event_subscriptions VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,old_secret=excluded.old_secret,rotation_until=excluded.rotation_until,expires=excluded.expires,verified_until=excluded.verified_until,revision=excluded.revision`,
       id, owner, encryptedUrl, identity.filters, encrypted, old && old !== secret ? existing.secret : existing?.old_secret ?? null, old && old !== secret ? now + 300_000 : existing?.rotation_until ?? 0, expires, now + 300_000, crypto.randomUUID());
     this.record(existing && existing.expires > now ? "renew" : "subscribe");
-    return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false };
+    return { id, refreshBefore: null, cursor: null, truncated: false };
     } finally { if (this.mutations.get(id) === mutation) this.mutations.delete(id); }
   }
   // Called only through the internal registry DO binding. User DO keeps its
@@ -212,6 +215,8 @@ export class WeixinEvents {
     this.ticking = true;
     try {
       const sql = this.ctx.storage.sql, now = Date.now();
+      // Upgrade live legacy leases only. Never revive expired or removed subscriptions.
+      sql.exec("UPDATE event_subscriptions SET expires=? WHERE expires>? AND expires<?", NO_EXPIRY, now, NO_EXPIRY);
       sql.exec("DELETE FROM event_subscriptions WHERE expires<=?", now);
       sql.exec("UPDATE event_subscriptions SET old_secret=NULL WHERE rotation_until<=? AND old_secret IS NOT NULL", now);
       sql.exec("DELETE FROM event_deliveries WHERE NOT EXISTS (SELECT 1 FROM event_subscriptions s WHERE s.id=sub_id)");
@@ -238,7 +243,7 @@ export class WeixinEvents {
     } catch { /* No callback URL, response, secret or message content in logs. */ }
     const success = status >= 200 && status < 300;
     // All failures, including 410 and redirects, leave the subscription active.
-    // The network layer never follows a redirect. Retry continues until expiry.
+    // The network layer never follows a redirect. Retry continues while subscribed.
     sql.exec("UPDATE event_deliveries SET status=?,retry_at=? WHERE sub_id=? AND occurrence=?", success ? "sent" : "pending", Date.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(d.attempts, 6)) + Math.floor(Math.random() * 5000), d.sub_id, d.occurrence);
     this.record("delivery", status);
     if (!success) {

@@ -30,8 +30,8 @@ test('independent Standard Webhooks HMAC over exact UTF-8 bytes',async()=>{
  const body='{"x":"珠海"}';assert.equal(await signature(secret,'evt_1',123,body),'v1,'+createHmac('sha256',Buffer.alloc(32,7)).update(`evt_1.123.${body}`).digest('base64'));
  assert.notEqual(await signature(secret,'evt_1',123,body),await signature(secret,'evt_1',124,body));
 });
-test('finite TTL and minimal event filters validation',()=>{
- assert.equal(expiration(null,0),86400000);assert.equal(expiration(1e12,0),604800000);for(const t of [0,-1,'1',NaN,1.5])assert.throws(()=>expiration(t,0));
+test('permanent subscription and minimal event filters validation',()=>{
+ for(const t of [undefined,null,86400000,1e12])assert.equal(expiration(t,0),Number.MAX_SAFE_INTEGER);for(const t of [0,-1,'1',NaN,1.5])assert.throws(()=>expiration(t,0));
  assert.throws(()=>eventIdentityParams({...raw(),arguments:{owner:'other'}}));
 });
 test('signed challenge, encrypted callback and secret, renewal and rotation',async()=>{
@@ -135,5 +135,26 @@ test('registry diagnostics are read-only, survive expiry and omit sensitive data
   assert.equal(events.status().activeSubscriptions,0);
   assert.equal(events.status().expiresAt,null);
   assert.equal(events.status().lastDeliveryStatus,503);
+ } finally {m.restore();db.close()}
+});
+
+test('live legacy leases become permanent and remain removable after renewal', async () => {
+ const {events,db}=fixture(), m=mock();
+ try {
+  const sub:any=await events.request('events/subscribe','owner',raw());
+  assert.equal(sub.refreshBefore,null);
+  db.prepare('UPDATE event_subscriptions SET expires=?').run(Date.now()+86400000);
+  assert.equal(events.status().permanent,false);
+  await events.tick();
+  assert.equal(events.status().permanent,true);
+  assert.equal(events.status().expiresAt,null);
+  const renewed:any=await events.request('events/subscribe','owner',{...raw(),ttlMs:86400000});
+  assert.equal(renewed.refreshBefore,null);
+  assert.equal(events.status().activeSubscriptions,1);
+  assert.equal(events.status().permanent,true);
+  await events.request('events/unsubscribe','owner',raw());
+  await events.tick();
+  assert.equal(events.status().activeSubscriptions,0);
+  assert.equal(events.status().permanent,false);
  } finally {m.restore();db.close()}
 });
